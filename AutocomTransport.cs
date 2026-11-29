@@ -1,9 +1,11 @@
-﻿using System;
+using System.IO.Ports;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.IO.Ports;
 using Microsoft.Win32.SafeHandles;
 
 namespace ZoneTool
@@ -13,11 +15,12 @@ namespace ZoneTool
         private static readonly Guid G_USB = new Guid("A5DCBF10-6530-11D2-901F-00C04FB951ED");
         private SafeFileHandle hDev;
         private IntPtr hUsb = IntPtr.Zero;
+        private IntPtr hFt = IntPtr.Zero; private SerialPort spCom = null;
         private string curTx = "7E0", curRx = "7E8";
         private bool isKLine = false;
         public Action<string> Log { get; set; }
         public static AutocomTransport SharedInstance { get; set; }
-        public bool IsOpen { get { return (hUsb != IntPtr.Zero); } }
+        public bool IsOpen { get { return hFt != IntPtr.Zero || hUsb != IntPtr.Zero || (spCom != null && spCom.IsOpen); } }
         public string ActivePort { get; private set; }
         public string FirmwareInfo { get; private set; }
         public double ObdVoltage { get; private set; }
@@ -29,15 +32,15 @@ namespace ZoneTool
         [DllImport("setupapi.dll")] static extern bool SetupDiEnumDeviceInterfaces(IntPtr s, IntPtr d, ref Guid g, uint i, ref IF_DATA id);
         [DllImport("setupapi.dll", CharSet = CharSet.Auto)] static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr s, ref IF_DATA id, ref IF_DET det, uint sz, out uint req, IntPtr d);
         [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr s);
-        [DllImport("kernel32.dll", CharSet = CharSet.Auto)] static extern SafeFileHandle CreateFile(string n, uint a, uint sh, IntPtr sa, uint cd, uint fl, IntPtr t);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)] static extern SafeFileHandle CreateFile(string n, uint a, uint sh, IntPtr sa, uint cd, uint fl, IntPtr t);
         [DllImport("winusb.dll")] static extern bool WinUsb_Initialize(SafeFileHandle h, out IntPtr u);
-        [DllImport("winusb.dll")] static extern bool WinUsb_Free(IntPtr u);
+        [DllImport("winusb.dll")] static extern bool WinUsb_Free(IntPtr u); [DllImport("ftd2xx.dll")] static extern uint FT_CreateDeviceInfoList(out uint n); [DllImport("ftd2xx.dll")] static extern uint FT_Open(int idx, out IntPtr h); [DllImport("ftd2xx.dll")] static extern uint FT_Close(IntPtr h); [DllImport("ftd2xx.dll")] static extern uint FT_SetBaudRate(IntPtr h, uint b); [DllImport("ftd2xx.dll")] static extern uint FT_SetDataCharacteristics(IntPtr h, byte wl, byte sb, byte par); [DllImport("ftd2xx.dll")] static extern uint FT_SetFlowControl(IntPtr h, ushort fc, byte xon, byte xoff); [DllImport("ftd2xx.dll")] static extern uint FT_SetTimeouts(IntPtr h, uint rt, uint wt); [DllImport("ftd2xx.dll")] static extern uint FT_Purge(IntPtr h, uint m); [DllImport("ftd2xx.dll")] static extern uint FT_Write(IntPtr h, byte[] b, uint n, out uint w); [DllImport("ftd2xx.dll")] static extern uint FT_Read(IntPtr h, byte[] b, uint n, out uint r); [DllImport("ftd2xx.dll")] static extern uint FT_GetQueueStatus(IntPtr h, out uint rx); [DllImport("kernel32.dll", SetLastError=true)] static extern bool WriteFile(SafeFileHandle h, byte[] b, uint n, out uint w, IntPtr o); [DllImport("kernel32.dll", SetLastError=true)] static extern bool ReadFile(SafeFileHandle h, byte[] b, uint n, out uint r, IntPtr o); [DllImport("kernel32.dll")] static extern bool SetupComm(SafeFileHandle h, uint rx, uint tx); [DllImport("kernel32.dll")] static extern bool SetCommTimeouts(SafeFileHandle h, ref COMMTIMEOUTS t); [StructLayout(LayoutKind.Sequential)] struct COMMTIMEOUTS { public uint ri, rtm, rtc, wtm, wtc; }
         [DllImport("winusb.dll")] static extern bool WinUsb_ControlTransfer(IntPtr u, SETUP_PKT p, byte[] b, uint l, out uint x, IntPtr o);
         [DllImport("winusb.dll")] static extern bool WinUsb_WritePipe(IntPtr u, byte pid, byte[] b, uint l, out uint x, IntPtr o);
         [DllImport("winusb.dll")] static extern bool WinUsb_ReadPipe(IntPtr u, byte pid, byte[] b, uint l, out uint x, IntPtr o);
         [DllImport("winusb.dll")] static extern bool WinUsb_SetPipePolicy(IntPtr u, byte pid, uint pt, uint vl, ref uint v);
 
-        private void WLog(string m) { if (Log != null) Log("[ADP186] " + m); }
+        private string FindCom() { try { foreach (var s in System.IO.Ports.SerialPort.GetPortNames()) { if (!s.Equals("COM1", StringComparison.OrdinalIgnoreCase) && !s.Equals("COM3", StringComparison.OrdinalIgnoreCase)) return s; } } catch { } return "COM9"; } private void WLog(string m) { if (Log != null) Log("[ADP186] " + m); }
         private string FindPath()
         {
             Guid g = G_USB; IntPtr h = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12);
@@ -59,7 +62,7 @@ namespace ZoneTool
             return null;
         }
         private void Ctrl(byte req, ushort val) { uint x = 0; WinUsb_ControlTransfer(hUsb, new SETUP_PKT { ReqType = 0x40, Req = req, Val = val }, null, 0, out x, IntPtr.Zero); }
-        private int WriteRaw(byte[] d) { if (hUsb != IntPtr.Zero) { uint w = 0; WinUsb_WritePipe(hUsb, 0x02, d, (uint)d.Length, out w, IntPtr.Zero); return (int)w; } return 0; }
+        private int WriteRaw(byte[] d) { if (spCom != null && spCom.IsOpen) { spCom.Write(d, 0, d.Length); return d.Length; } if (hUsb != IntPtr.Zero) { uint w = 0; WinUsb_WritePipe(hUsb, 0x02, d, (uint)d.Length, out w, IntPtr.Zero); return (int)w; } if (hFt != IntPtr.Zero) { uint w = 0; FT_Write(hFt, d, (uint)d.Length, out w); return (int)w; } return 0; }
         private byte[] ReadRaw(int ms)
         {
             Thread.Sleep(ms);
@@ -71,6 +74,7 @@ namespace ZoneTool
                 byte[] p = (byte[])Array.CreateInstance(typeof(byte), (int)(r - 2));
                 Array.Copy(rx, 2, p, 0, p.Length); return p;
             }
+            if (spCom != null && spCom.IsOpen) { int avail = spCom.BytesToRead; if (avail <= 0) return new byte[0]; byte[] b = new byte[avail]; int r = spCom.Read(b, 0, avail); if (r == avail) return b; byte[] p = new byte[r]; Array.Copy(b, p, r); return p; } if (hFt != IntPtr.Zero) { uint rx = 0; FT_GetQueueStatus(hFt, out rx); if (rx == 0) return new byte[0]; byte[] b = new byte[rx]; uint r = 0; FT_Read(hFt, b, rx, out r); if (r <= 0) return new byte[0]; byte[] p = new byte[r]; Array.Copy(b, p, (int)r); return p; }
             return (byte[])Array.CreateInstance(typeof(byte), 0);
         }        public string SendStarCmd(string starCmd, int waitMs)
         {
@@ -100,7 +104,28 @@ namespace ZoneTool
         }
         public string Open(string portOrNull)
         {
-            Close(); string path = FindPath();
+            if (SharedInstance != null && SharedInstance != this) { try { SharedInstance.Close(); } catch { } }
+            Close();
+            try
+            {
+                uint numDevs = 0;
+                uint stList = FT_CreateDeviceInfoList(out numDevs);
+                WLog("FTDI laitteita: " + numDevs + " (st=" + stList + ")");
+                if (numDevs > 0 && FT_Open(0, out hFt) == 0 && hFt != IntPtr.Zero)
+                {
+                    FT_SetBaudRate(hFt, 115200);
+                    FT_SetDataCharacteristics(hFt, 8, 0, 0);
+                    FT_SetFlowControl(hFt, 0, 0, 0);
+                    FT_SetTimeouts(hFt, 250, 250);
+                    FT_Purge(hFt, 3);
+                    SharedInstance = this;
+                    ActivePort = "FTD2XX USB0 (ADP186 suora)";
+                    WLog("Avattu " + ActivePort + " [ADP186 ASCII *protokolla]");
+                    ProbeHardwareInfo();
+                    return ActivePort;
+                }
+            }
+            catch (Exception fex) { WLog("FTD2XX err: " + fex.Message); } string path = FindPath();
             if (!string.IsNullOrEmpty(path))
             {
                 hDev = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
@@ -112,7 +137,28 @@ namespace ZoneTool
                     ReadRaw(60); WLog("Avattu " + ActivePort + " [ADP186 ASCII *protokolla]"); ProbeHardwareInfo(); return ActivePort;
                 }
             }
-            WLog("ADP186 WinUSB-laitetta ei loytynyt."); return null;
+            string cn = FindCom();
+            try
+            {
+                SerialPort s = new SerialPort(cn, 115200, Parity.None, 8, StopBits.One);
+                s.ReadTimeout = 250;
+                s.WriteTimeout = 250;
+                s.DtrEnable = true;
+                s.RtsEnable = true;
+                s.Open();
+                spCom = s;
+                SharedInstance = this;
+                ActivePort = cn + " (Autocom/WOW! VCP)";
+                WLog("Avattu " + ActivePort + " [ADP186 ASCII *protokolla]");
+                ProbeHardwareInfo();
+                return ActivePort;
+            }
+            catch (Exception ex)
+            {
+                WLog(cn + " err: " + ex.Message);
+                WLog("ADP186/Autocom-laitetta ei loytynyt.");
+                return null;
+            }
         }
         public void SelectEcu(string tx, string rx)
         {
@@ -145,7 +191,13 @@ namespace ZoneTool
             }
             return sb.ToString();
         }
-        public void Close() { try { if (hUsb != IntPtr.Zero) { WinUsb_Free(hUsb); hUsb = IntPtr.Zero; } } catch { } try { if (hDev != null && !hDev.IsInvalid) { hDev.Close(); hDev.Dispose(); } } catch { } hDev = null; }
+        public void Close() { try { if (spCom != null) { spCom.Close(); spCom.Dispose(); spCom = null; } } catch { } try { if (hFt != IntPtr.Zero) { FT_Close(hFt); hFt = IntPtr.Zero; } } catch { } try { if (hUsb != IntPtr.Zero) { WinUsb_Free(hUsb); hUsb = IntPtr.Zero; } } catch { } try { if (hDev != null && !hDev.IsInvalid) { hDev.Close(); hDev.Dispose(); } } catch { } hDev = null; }
         public void Dispose() { Close(); }
     }
 }
+
+
+
+
+
+
