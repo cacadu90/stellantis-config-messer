@@ -165,7 +165,7 @@ namespace ZoneTool
             curTx = (tx ?? "7E0").Trim(); curRx = (rx ?? "7E8").Trim();
             isKLine = curTx.StartsWith("KLINE", StringComparison.OrdinalIgnoreCase) || curTx.Length <= 2;
             WLog("SelectEcu TX=" + curTx + " RX=" + curRx + (isKLine ? " [K-Line]" : " [CAN]"));
-            if (IsOpen) SendStarCmd("*333_1", 60);
+            if (IsOpen) SendStarCmd("*333_1", 60); if (isKLine && curTx.Length == 2) { string initCmd = curTx.Equals("34", StringComparison.OrdinalIgnoreCase) ? "*605341019C110" : ("*605" + curTx); string kr = SendStarCmd(initCmd, 2600); WLog("K-Line 5-baud init (" + initCmd + ") -> " + (string.IsNullOrEmpty(kr) ? "ei vastausta" : kr)); }
         }
         public string Send(string cmdHex, string[] tokens, int maxMs)
         {
@@ -180,12 +180,12 @@ namespace ZoneTool
         {
             if (!IsOpen) Open("");
             if (!IsOpen) return "ADP186 VCI ei ole kytketty USB-porttiin.";
-            var sb = new StringBuilder("=== 1997 PEUGEOT 406 D8 (ES9J4 V6) — ADP186 / ADP186 SKANNAUS ===\r\n" + ProbeHardwareInfo() + "\r\n");
+            var sb = new StringBuilder("=== 1997 PEUGEOT 406 D8 (ES9J4 V6) ??? ADP186 / ADP186 SKANNAUS ===\r\n" + ProbeHardwareInfo() + "\r\n");
             string[] ecus = new string[] { "Pin 7: Bosch MP 7.0 (9psamp72s)", "Pin 11: Automaattivaihteisto ZF 4HP20", "Pin 12: ABS Teves Mk20 (9psamk20es9)", "Pin 13: Airbag AC4 (9psasrsac4s)" };
-            string[] cmds = new string[] { "*605E07", "*605E0B", "*605E0C", "*605E0D" };
+            string[] cmds = new string[] { "*605341019C110", "*605E0B", "*605E0C", "*605E0D" };
             for (int i = 0; i < ecus.Length; i++)
             {
-                string r = SendStarCmd(cmds[i], 140);
+                string r = SendStarCmd(cmds[i], 2600); if (i == 0 && !string.IsNullOrEmpty(r) && r.IndexOf("ERR", StringComparison.OrdinalIgnoreCase) < 0) { string dtc = SendStarCmd("*600088233", 600); if (!string.IsNullOrEmpty(dtc)) r += " | DTC(088233): " + dtc; }
                 string rStr = !string.IsNullOrEmpty(r) ? ("VASTASI: " + r) : "Ei vastausta (odottaa 12V OBD-virtaa)";
                 sb.AppendLine(ecus[i] + " -> " + rStr); WLog(ecus[i] + " -> " + rStr);
             }
@@ -195,6 +195,8 @@ namespace ZoneTool
         public void Dispose() { Close(); }
     }
 }
+
+
 
 
 
